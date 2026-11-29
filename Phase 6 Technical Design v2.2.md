@@ -1,0 +1,1215 @@
+Phase 6 Technical Design
+
+v2.2 · 2026-11-29 · Design Review Only
+
+Overview
+
+[§01 Executive Summary](#s01)[§02 Architecture Findings](#s02) [§03 Implementation Findings](#s03)[§04 Scope](#s04)[§05 Out of Scope](#s05)
+
+Instructor Management
+
+[§06 Instructor Management](#s06)[§07 Department Association](#s07)[§08 Cross-Dept Workflow](#s08)
+
+Assignment Lifecycle
+
+[§09 Assignment Lifecycle](#s09)[§10 Replacement Workflow](#s10) [§11 Content Ownership & Access](#s11)[§12 Semester Restrictions](#s12)[§13 Archival Visibility](#s13)
+
+Import & Notifications
+
+[§14 Bulk Import](#s14)[§15 Notifications](#s15)
+
+Authorization & API
+
+[§16 Authorization Matrix](#s16)[§17 Permissions](#s17) [§18 Database Design](#s18)[§19 Constraints & Indexes](#s19)[§20 API Endpoints](#s20)
+
+Implementation
+
+[§21 Audit Events](#s21)[§22 Concurrency](#s22) [§23 Error Handling](#s23)[§24 Testing](#s24) [§25 Phase 7 Deps](#s25)[§26 Milestones](#s26) [§27 Risks](#s27)[§28 Decisions Log](#s28)
+
+v2.2 · Design Review Only
+
+# Phase 6 — Teaching Assignment Management
+
+Technical Design Report · v2.2 Four Targeted Corrections
+
+**Project:** NUML University Management System **Phase:** 6 of \~10 **Status:** Awaiting Implementation Approval **Date:** 2026-11-29
+
+Safety Constraints — Absolute
+
+- Do NOT run migrations against the development database (`numl_sums`).
+- Do NOT drop, truncate, reset, or delete development database data.
+- Do NOT run VALIDATE CONSTRAINT without explicit approval.
+- Do NOT commit without explicit user approval.
+- Keep `ck_bulk_sessions_terminal_invariant` (Phase 5) as NOT VALID.
+- Do NOT modify `frontend/package-lock.json`.
+- Do NOT implement Phase 6. This is a design document only.
+
+## §01 Executive Summary
+
+Phase 6 delivers the teaching assignment management system: instructor department membership, offer-based assignment lifecycle, replacement workflows, in-portal and email notifications, bulk CSV import, and student-facing assigned-instructor visibility.
+
+### v2.2 Corrections (Targeted)
+
+| # | Correction | Sections Affected |
+| --- | --- | --- |
+| C1 | Bulk CSV adds `program` column. Section resolved by Department + Program + Section (unique triple). Ambiguous or missing section returns actionable row error. Never silently chooses a section. | §04 V8, §14, §20 |
+| C2 | Subject-name normalization: both partial unique indexes changed from `lower(subject_name)` to `lower(btrim(subject_name))`. Same normalization applied in service layer before INSERT and before slot lookup. V5 updated. | §04 V5, §18, §19, §22, §23 |
+| C3 | Concurrency §22 extended: (A) term status checked inside acceptance transaction using SELECT FOR SHARE on academic_terms row; (B) consistent lock order for concurrent cancel-ACTIVE / accept-replacement to prevent deadlock. | §22, §23 |
+| C4 | Cancellation authorization reconciled across §09, §12, §16, §20. Normal cancellation blocked in COMPLETED/ARCHIVED for HOD/DEPT_STAFF. MAIN_ADMIN emergency cancellation (stranded PENDING_OFFERs) explicitly distinguished, separately audited. | §09, §12, §16, §20, §21, §23 |
+
+### All v2.1 Decisions Preserved
+
+- HOD creates PENDING_OFFER; instructor accepts → ACTIVE or declines → DECLINED.
+- One pending offer per teaching slot (section + term + normalized subject) at any time.
+- Cross-department teaching allowed: INSTRUCTOR role only, no InstructorDepartment membership required.
+- COMPLETED = frozen (all assignment changes blocked). ARCHIVED = frozen + operational content hidden.
+- In-portal Notification rows written synchronously; email at-most-once via BackgroundTasks.
+- Bulk import creates PENDING_OFFER rows only — never direct ACTIVE assignments.
+- All six v2.1 open questions remain resolved (see §28).
+
+## §02 Existing Architecture Findings
+
+- FastAPI modular monolith, SQLAlchemy 2.0 sync, `autoflush=False`, `expire_on_commit=False`.
+- PostgreSQL READ COMMITTED isolation with parent-first row locking convention.
+- All models use `BaseModel` (provides `id` UUID PK, `created_at`, `updated_at`).
+- No InstructorProfile table. Instructor = `users` row + INSTRUCTOR in `user_roles`.
+- Two-layer authorization: `instructor_departments` = administrative scope; `teaching_assignments` = teaching resource scope.
+- Email via `schedule_email(background_tasks, sender, message)` — at-most-once, no retry queue, failures logged.
+- Redis client exists but no job workers (no RQ, no Celery). No persistent retry infrastructure.
+- No in-portal notification table exists — must be created as Phase 6 deliverable.
+- `COURSE_ASSIGN_INSTRUCTOR` permission exists and is seeded to HOD.
+- DepartmentStaffPermission system exists for role-bound permission delegation to DEPARTMENT_STAFF. `DepartmentScopeRepository._staff_assignment_grants()` already checks this.
+- Section model: `program_id FK→programs`; programs have `department_id FK→departments`. Section has NO term_id — sections persist across terms.
+- Section uniqueness: `UniqueConstraint(program_id, semester_level, lower(name))`. Sections with the same name can exist in the same program at different semester levels.
+
+Gap: DepartmentScopeRepository Missing is_active Filter
+
+`user_has_department_permission()` INSTRUCTOR branch checks InstructorDepartment WITHOUT `is_active` filter. After Phase 6 adds `is_active`, this method must be updated in M1. Mandatory — see §07.
+
+## §03 Current Implementation Findings
+
+### InstructorDepartment Table (Current State)
+
+```
+-- Current instructor_departments:
+-- id, user_id FK→users CASCADE, department_id FK→departments RESTRICT,
+-- created_at, updated_at
+-- UniqueConstraint(user_id, department_id)
+-- MISSING: is_active, assigned_by_user_id
+```
+
+### Permission Catalogue Gaps
+
+| Permission | Exists? | Action |
+| --- | --- | --- |
+| `course.assign_instructor` | YES — HOD | Reuse for all HOD/staff write operations |
+| `instructor.view` | NO | Add Phase 6 |
+| `instructor.manage` | NO | Add Phase 6 |
+| `teaching_assignment.view` | NO | Add Phase 6 |
+
+### Audit Constants Gaps
+
+The following must be added to `backend/app/modules/audit/constants.py`:
+
+```
+-- AuditAction additions (exact string values):
+INSTRUCTOR_DEPT_ADDED               = "instructor_dept.added"
+INSTRUCTOR_DEPT_DEACTIVATED         = "instructor_dept.deactivated"
+INSTRUCTOR_DEPT_REACTIVATED         = "instructor_dept.reactivated"
+TEACHING_OFFER_CREATED              = "teaching.offer_created"
+TEACHING_OFFER_ACCEPTED             = "teaching.offer_accepted"
+TEACHING_OFFER_DECLINED             = "teaching.offer_declined"
+TEACHING_OFFER_CANCELLED            = "teaching.offer_cancelled"
+TEACHING_ASSIGNMENT_CANCELLED       = "teaching.assignment_cancelled"
+TEACHING_ASSIGNMENT_REPLACED        = "teaching.assignment_replaced"
+TEACHING_OFFER_EMERGENCY_CANCELLED  = "teaching.offer_emergency_cancelled"  -- NEW v2.2
+TEACHING_BULK_UPLOADED              = "teaching.bulk_uploaded"
+TEACHING_BULK_CONFIRMED             = "teaching.bulk_confirmed"
+TEACHING_BULK_COMPLETED             = "teaching.bulk_completed"
+
+-- AuditEntityType additions:
+INSTRUCTOR_DEPARTMENT = "instructor_department"
+TEACHING_ASSIGNMENT   = "teaching_assignment"
+BULK_TEACHING_SESSION = "bulk_teaching_session"
+```
+
+## §04 Phase 6 Scope
+
+1. **Instructor department membership management** — HOD adds/deactivates instructors; `is_active` filter on scope checks updated in M1.
+2. **Teaching assignment offer lifecycle** — HOD creates one PENDING_OFFER per slot; instructor accepts (→ ACTIVE) or declines (→ DECLINED); HOD can cancel within UPCOMING/ACTIVE terms (→ CANCELLED).
+3. **Replacement workflow** — HOD creates new offer to Teacher B; Teacher A remains ACTIVE until Teacher B accepts; atomic REPLACED/ACTIVE swap.
+4. **In-portal and email notifications** — new Notification table; instructor notified on offer; HOD notified on response.
+5. **Assignment history** — terminal states preserved permanently; `replaces_assignment_id` tracks explicit replacement chain.
+6. **Bulk CSV import** — M1/M2/M3 pattern; creates PENDING_OFFER rows only; section resolved by Department + Program + Section.
+7. **Student-facing assigned-instructor view** — students see the currently ACTIVE instructor for their own section and term.
+8. **Content ownership invariant** — `created_by_user_id` preserved through replacement; Teacher B gains resource access; Teacher A loses active teaching access.
+9. **Emergency cancellation** (MAIN_ADMIN only) — cancellation of stranded PENDING_OFFERs in COMPLETED/ARCHIVED terms, separately audited.
+
+### Validation Rules (V-Rules)
+
+| Rule | Check | Enforced At |
+| --- | --- | --- |
+| V1 | Instructor user exists and `users.is_active = TRUE` | Service layer |
+| V2 | User has INSTRUCTOR system role (no InstructorDepartment check — cross-dept allowed) | Service layer |
+| V3 | Section exists and `sections.is_active = TRUE` | Service layer |
+| V4 | Term exists and status ∈ {UPCOMING, ACTIVE} (COMPLETED and ARCHIVED both blocked) | Service layer — checked at offer creation AND at offer acceptance (see §22-A) |
+| V5 Updated v2.2 | No existing PENDING_OFFER for **(section_id, term_id, lower(btrim(subject_name)))** — one pending offer per slot regardless of instructor | Partial unique index (DB) + service pre-check; service must btrim+lower subject_name before comparison |
+| V6 | At acceptance: if existing ACTIVE row for (section_id, term_id, lower(btrim(subject_name))) exists → replacement path, not conflict | Service layer, atomic transaction (see §22) |
+| V7 | `btrim(subject_name)` length ≥ 1 | DB CHECK + service layer |
+| V8 Updated v2.2 | Bulk import: (a) CSV department + program + section identifies exactly one section — error if 0 or >1 matches; (b) identified section's actual department matches the CSV department value | Bulk service layer during M1 validation |
+
+## §05 Explicit Out-of-Scope Items
+
+- **Course catalog / Course model** — subject_name is free text until Phase 7.
+- **Assignment editing after ACTIVE** — ACTIVE assignments are immutable; cancel and re-offer to change subject/section.
+- **Content item implementation** (grades, attendance, assignments) — Phases 9/10; Phase 6 establishes the content ownership and access invariant as an architectural rule only.
+- **Redis-backed notification queue** — email remains at-most-once BackgroundTasks; a persistent queue is a future enhancement identified in §27.
+- **Frontend implementation** — backend only.
+- **InstructorProfile extension** — no separate profile table.
+- **Instructor self-registration for departments** — only HOD/MAIN_ADMIN can add.
+
+## §06 Instructor Management Design
+
+Instructor identity = `users` row (`is_active = TRUE`) + INSTRUCTOR in `user_roles`.
+
+### Instructor Account Deactivation (Definitive)
+
+Decision (Closed)
+
+- Deactivated instructor cannot log in and cannot accept or decline pending offers.
+- Existing PENDING_OFFER rows remain recorded — not auto-cancelled.
+- Existing ACTIVE TeachingAssignment records remain recorded as historical fact.
+- Department arranges replacement through the normal workflow.
+- Setting `users.is_active = FALSE` does NOT trigger any cascade on `teaching_assignments`.
+
+### Instructor Listing for HOD
+
+HOD searches all users with INSTRUCTOR role (global user search filtered by role). InstructorDepartment membership is NOT required to create an offer — it is administrative tracking only.
+
+## §07 Department Association Design
+
+### InstructorDepartment Changes (Phase 6 Additions)
+
+```
+-- New columns on instructor_departments:
+ALTER TABLE instructor_departments
+  ADD COLUMN is_active           BOOLEAN NOT NULL DEFAULT TRUE,
+  ADD COLUMN assigned_by_user_id UUID REFERENCES users(id) ON DELETE RESTRICT;
+
+CREATE INDEX ix_instructor_depts_dept_active
+  ON instructor_departments(department_id, user_id) WHERE is_active = TRUE;
+CREATE INDEX ix_instructor_depts_user_active
+  ON instructor_departments(user_id) WHERE is_active = TRUE;
+```
+
+M1 Mandatory: Update DepartmentScopeRepository
+
+After adding `is_active`, `DepartmentScopeRepository.user_has_department_permission()` MUST add `InstructorDepartment.is_active == True` to its INSTRUCTOR branch. Mandatory in M1.
+
+### InstructorDepartment Operations
+
+| Operation | Who | Effect on Teaching Assignments |
+| --- | --- | --- |
+| Add instructor to department | HOD (own dept), MAIN_ADMIN (any) | None — administrative only |
+| Deactivate instructor from department | HOD (own dept), MAIN_ADMIN (any) | None — does NOT cancel assignments |
+| Reactivate instructor in department | HOD (own dept), MAIN_ADMIN (any) | None |
+
+## §08 Cross-Department Workflow
+
+Confirmed: Cross-Department Teaching Allowed
+
+An instructor from Department A may teach in Department B. Requirements: INSTRUCTOR role + active user. No InstructorDepartment row in the target department is required or checked.
+
+### Two-Layer Authorization Model
+
+| Layer | Table | Grants Access To |
+| --- | --- | --- |
+| Administrative scope | `instructor_departments` | Department-level visibility for instructors who belong to that department administratively |
+| Teaching resource scope | `teaching_assignments` (ACTIVE) | Specific section actions (attendance, grades, materials) — regardless of InstructorDepartment membership |
+
+These two scopes are independent. An ACTIVE cross-department TeachingAssignment grants access only to the specific section being taught — not full department-level administrative access.
+
+## §09 Teaching Assignment Lifecycle
+
+### Status Enum
+
+| Status | Meaning | Terminal? |
+| --- | --- | --- |
+| PENDING_OFFER | HOD created offer; awaiting instructor response | No |
+| ACTIVE | Instructor accepted; currently teaching | No (→ REPLACED or CANCELLED) |
+| DECLINED | Instructor declined | Yes |
+| CANCELLED | Cancelled by authorized party | Yes |
+| REPLACED | Superseded by new instructor accepting an offer | Yes |
+
+### Allowed Transitions Updated v2.2
+
+| From | To | Actor | Condition |
+| --- | --- | --- | --- |
+| PENDING_OFFER | ACTIVE | Instructor (self only) | Term status ∈ {UPCOMING, ACTIVE} at acceptance time (checked inside transaction — see §22-A) |
+| PENDING_OFFER | DECLINED | Instructor (self only) | Always allowed regardless of term status |
+| PENDING_OFFER | CANCELLED | HOD (dept scope) or AUTH DEPT_STAFF | Term status ∈ {UPCOMING, ACTIVE}; `cancelled_reason` required |
+| PENDING_OFFER | CANCELLED (emergency) | MAIN_ADMIN only | Any term status including COMPLETED/ARCHIVED; `cancelled_reason` + `emergency_reason` required; logged as TEACHING_OFFER_EMERGENCY_CANCELLED |
+| ACTIVE | REPLACED | System only (§10 atomic swap) | Only during replacement acceptance transaction |
+| ACTIVE | CANCELLED | HOD (dept scope) or AUTH DEPT_STAFF | Term status ∈ {UPCOMING, ACTIVE}; `cancelled_reason` required; blocked if PENDING_OFFER exists for same slot |
+
+HOD/DEPT_STAFF Cancellation Scope
+
+HOD or authorized DEPT_STAFF can cancel any PENDING_OFFER or ACTIVE assignment that falls within their department scope (section belongs to a program in their department). Normal cancellation is blocked when the term is COMPLETED or ARCHIVED — only MAIN_ADMIN emergency cancellation is available in those states.
+
+### Assignment Detail Field Sources
+
+| Display Field | Source |
+| --- | --- |
+| Subject / course name | `teaching_assignments.subject_name` |
+| Course code | `teaching_assignments.subject_code` (nullable) |
+| Program | `sections.program_id → programs.name` |
+| Section | `sections.name` |
+| Semester | `academic_terms.name` (e.g. "Fall 2026") |
+| Department offering the subject | `sections.program_id → programs.department_id → departments.name` |
+| Assignment status | `teaching_assignments.status` |
+| Assigned by | `teaching_assignments.offered_by_user_id → users.first_name + last_name` |
+| Assignment date | `teaching_assignments.created_at` |
+| Previous instructor (if replacement) | `teaching_assignments.replaces_assignment_id → instructor_id → users.first_name + last_name` |
+
+## §10 Replacement Workflow
+
+Teacher A is ACTIVE for slot X. HOD creates an offer to Teacher B → one PENDING_OFFER row for slot X. Teacher A continues teaching. On Teacher B's acceptance, an atomic transaction sets Teacher A → REPLACED and Teacher B → ACTIVE.
+
+One Pending Offer Per Slot
+
+Only one PENDING_OFFER may exist per teaching slot at any time (V5). The HOD cannot create two simultaneous competing replacement offers to two different instructors for the same slot.
+
+### replaces_assignment_id
+
+- Self-referencing FK: `teaching_assignments.replaces_assignment_id → teaching_assignments.id ON DELETE RESTRICT`
+- Set atomically during acceptance when a replacement occurs; NULL for first-assignment rows.
+- Chains: C.replaces_assignment_id → B.id → B.replaces_assignment_id → A.id
+
+### Atomic Replacement Transaction
+
+```
+BEGIN;
+
+-- 1. Lock AcademicTerm to prevent concurrent term-status change:
+SELECT status FROM academic_terms
+  WHERE id = :term_id FOR SHARE;
+-- If status NOT IN ('UPCOMING', 'ACTIVE'): ROLLBACK; raise 400.
+
+-- 2. Lock PENDING_OFFER row (Teacher B):
+SELECT id, instructor_id, section_id, term_id, subject_name, status
+  FROM teaching_assignments
+  WHERE id = :offer_id AND status = 'PENDING_OFFER'
+  FOR UPDATE;
+-- If status ≠ PENDING_OFFER: ROLLBACK; raise 422.
+
+-- 3. Find and lock existing ACTIVE row for same slot (if any):
+SELECT id, instructor_id
+  FROM teaching_assignments
+  WHERE section_id = :section_id
+    AND term_id    = :term_id
+    AND lower(btrim(subject_name)) = lower(btrim(:subject_name))
+    AND status = 'ACTIVE'
+  FOR UPDATE;
+-- None found → simple first-accept; skip Step 4.
+
+-- 4 (replacement only): Set old ACTIVE → REPLACED:
+UPDATE teaching_assignments
+  SET status = 'REPLACED', updated_at = NOW()
+  WHERE id = :old_active_id;
+
+-- 5. Set PENDING_OFFER → ACTIVE:
+UPDATE teaching_assignments
+  SET status = 'ACTIVE',
+      responded_at = NOW(),
+      replaces_assignment_id = :old_active_id,  -- NULL if first-assign
+      updated_at = NOW()
+  WHERE id = :offer_id;
+
+-- 6. Write Notification rows (in transaction).
+
+-- Safety net: uq_ta_active_section_term_subject fires if two ACTIVE rows
+--             would result — rolls back with IntegrityError → 409.
+
+COMMIT;
+-- After commit: schedule emails via BackgroundTasks (at-most-once).
+```
+
+### Content Ownership on Replacement
+
+Invariant: Never Update created_by_user_id
+
+The replacement transaction touches ONLY `teaching_assignments` and `notifications` rows. It must NOT UPDATE content tables. Content created by Teacher A retains Teacher A's `created_by_user_id` permanently.
+
+## §11 Content Ownership and Resource Access
+
+| Concept | Definition | After Replacement |
+| --- | --- | --- |
+| **1. Current teaching assignment owner** | Instructor with ACTIVE TeachingAssignment for the slot | Teacher B — full teaching-management access to the section through the ACTIVE assignment |
+| **2. Original content creator** | `created_by_user_id` on a content item (Phase 9/10) | Remains Teacher A for items Teacher A created. Never changed. UI shows Teacher A as creator. |
+| **3. Historical assignment owner** | Instructor whose row has status REPLACED or CANCELLED | Teacher A — historical record is permanent; no active teaching access is granted through a REPLACED row. |
+| **4. Access to existing teaching resources** | Ability to view/use content already in the section | Teacher B gains access to ALL existing course content through the ACTIVE assignment. Teacher A loses access. |
+
+- Teacher A's REPLACED row does NOT grant resource access.
+- InstructorDepartment membership in the target department does NOT re-grant Teacher A access to the replaced slot's resources.
+- Teacher A retains a view of their own personal assignment status history (their own row) for informational purposes only.
+- Students retain uninterrupted access throughout and after a replacement.
+- Phases 9/10 must implement `created_by_user_id` FK on content models per this invariant.
+
+## §12 Semester Lifecycle Restrictions
+
+### Term Status Rules Updated v2.2
+
+| Term Status | Create Offer | Accept Offer | Decline Offer | Normal Cancel (HOD/STAFF) | Emergency Cancel (MAIN_ADMIN) |
+| --- | --- | --- | --- | --- | --- |
+| UPCOMING | YES | YES | YES | YES | N/A (use normal cancel) |
+| ACTIVE | YES | YES | YES | YES | N/A (use normal cancel) |
+| COMPLETED | NO (frozen) | NO (frozen) | YES | NO (frozen) | YES — stranded PENDING_OFFERs only |
+| ARCHIVED | NO | NO | YES | NO | YES — stranded PENDING_OFFERs only |
+
+Emergency Cancellation Scope
+
+Emergency cancellation is available to MAIN_ADMIN only and applies only to PENDING_OFFER rows — it cannot change an ACTIVE assignment to CANCELLED in a COMPLETED/ARCHIVED term. The purpose is strictly to resolve stranded PENDING_OFFER records that could not be accepted or declined due to term freezing. Emergency cancellation is separately audited (see §21).
+
+### COMPLETED vs ARCHIVED
+
+| Status | Assignment Operations | Portal Content Visibility |
+| --- | --- | --- |
+| COMPLETED | Frozen: all new assignment changes blocked for HOD/DEPT_STAFF. MAIN_ADMIN emergency cancel available for stranded PENDING_OFFERs. | No change — operational content remains accessible. |
+| ARCHIVED | Same as COMPLETED. | Operational content hidden from normal portal access (see §13). |
+
+Term Status Checked Twice During Acceptance
+
+V4 is checked at offer creation time AND again at acceptance time — inside the acceptance transaction with FOR SHARE on the academic_terms row (see §22-A). A term may transition from ACTIVE to COMPLETED between when an offer is created and when the instructor responds.
+
+## §13 Archival Visibility Behavior
+
+Cross-Phase Architectural Requirement
+
+These rules apply to content implemented in Phases 9/10. Phase 6 establishes them. Phases 9/10 must implement the visibility filters. Do NOT implement Phase 9 or 10 content in Phase 6.
+
+### Three Distinct Concerns
+
+| Concern | Rule |
+| --- | --- |
+| **1. Operational content visibility** | When a term is ARCHIVED, operational content is **hidden** from normal portal access for all roles: students, instructors, HODs, MAIN_ADMIN. Operational content = attendance records, uploaded materials, quizzes, internal marks. Records remain in PostgreSQL — no deletion. |
+| **2. Published final academic results** | Published final marks and results from ARCHIVED semesters **remain visible to students**. The visibility filter must NOT apply to published results. |
+| **3. Historical database retention** | All records remain stored regardless of term status. ARCHIVED does not trigger deletion, truncation, or cascade. |
+
+### Teaching Assignment Records for Archived Terms
+
+- All TeachingAssignment rows are retained and visible to HOD/MAIN_ADMIN for administrative history.
+- PENDING_OFFER rows for an archived term are blocked from acceptance and must be manually cancelled by MAIN_ADMIN via emergency cancellation.
+- Assignment metadata is administrative, not operational content — not hidden from HOD/admin.
+
+### Implementation Note for Phases 9/10
+
+Every query returning operational records to portal users must include: `JOIN academic_terms ... WHERE academic_terms.status != 'ARCHIVED'` — except queries for published final results, which must bypass this filter.
+
+## §14 Bulk Import Design Updated v2.2
+
+### Overview
+
+Bulk CSV import follows the Phase 5 M1/M2/M3 pattern. Creates PENDING_OFFER rows — never direct ACTIVE assignments. Instructors must accept individually.
+
+### CSV Column Specification Updated v2.2
+
+| Column | Required | Description |
+| --- | --- | --- |
+| `instructor_email_or_id` | Yes | Email or UUID of an active user with INSTRUCTOR role |
+| `department` | Yes | Department name or code that the section belongs to |
+| `program` | Yes | Program name within the department. Required to disambiguate sections with identical names across programs. |
+| `section` | Yes | Section name within the program |
+| `semester` | Yes | Term identifier (e.g. "Fall 2026" or term UUID) |
+| `subject_name` | Yes | Free-text subject name (until Phase 7 course catalog) |
+| `subject_code` | No | Optional short code |
+| `note` | No | Optional note for the offer |
+
+### Section Resolution Logic (V8) Updated v2.2
+
+The section is resolved by joining Department + Program + Section in sequence:
+
+```
+-- Resolve section from CSV row:
+SELECT s.id
+  FROM sections s
+  JOIN programs p ON s.program_id = p.id
+  JOIN departments d ON p.department_id = d.id
+  WHERE lower(d.name) = lower(btrim(:csv_department))
+     OR lower(d.code) = lower(btrim(:csv_department))  -- if departments have codes
+   AND lower(p.name) = lower(btrim(:csv_program))
+   AND lower(s.name) = lower(btrim(:csv_section))
+   AND s.is_active = TRUE;
+```
+
+| Resolution Outcome | Error Code | Message |
+| --- | --- | --- |
+| Exactly one section found | — | Proceed with that section |
+| Zero sections found | `SECTION_NOT_FOUND` | "No active section named '\[section\]' found in program '\[program\]' under department '\[department\]'. Check that the section exists and is active." |
+| Multiple sections found (same name, different semester_level) | `SECTION_AMBIGUOUS` | "Multiple sections named '\[section\]' exist in program '\[program\]'. Specify the section more precisely." (Section names are unique within a program only when semester_level differs; the import format does not currently include semester_level.) |
+
+Section Ambiguity Note
+
+Sections in the same program can share a name when they are at different semester levels (e.g., "BSCS 5-A" might theoretically exist in both "semester_level 5" and "semester_level 7"). If this ambiguity occurs in practice, the import row will fail with `SECTION_AMBIGUOUS`. The HOD must use the manual assignment endpoint for such rows. Never silently choose a section.
+
+The session-level `department_id` records the HOD's owning department for scope authorization. It does not replace per-row V8 validation.
+
+### Cross-Department Instructor in Bulk Import
+
+- V2 applies: instructor only needs INSTRUCTOR role, not InstructorDepartment membership in the target department.
+- The assignment detail will show the section's owning department as "Department offering the subject".
+
+### Row Error Requirements
+
+- Every invalid row has an actionable error code and message. No silent skipping.
+- A row's failure does not block other valid rows in M3.
+- V5 violation for a row: error code `SLOT_ALREADY_PENDING` — "A pending offer already exists for section '\[S\]', subject '\[X\]', term '\[T\]'. Cancel the existing offer before uploading a replacement."
+- Rows in bulk import never automatically replace existing active instructors.
+
+### Subject-Name Normalization in Bulk
+
+The service applies `btrim()` to `subject_name` before storing and before slot lookup. The normalized value is used in V5 comparison and stored in the PENDING_OFFER row.
+
+### Bulk Table Schema
+
+```
+CREATE TABLE bulk_teaching_sessions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    uploaded_by_user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    department_id       UUID NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
+    term_id             UUID NOT NULL REFERENCES academic_terms(id) ON DELETE RESTRICT,
+    status VARCHAR(30) NOT NULL
+      CHECK (status IN ('PENDING','VALIDATED','CONFIRMING','COMPLETED','FAILED','EXPIRED')),
+    file_name VARCHAR(500), file_size_bytes BIGINT, file_sha256 CHAR(64),
+    total_rows INTEGER, valid_count INTEGER, invalid_count INTEGER,
+    confirmed_rows JSONB,
+    imported_count INTEGER DEFAULT 0, failed_count INTEGER DEFAULT 0,
+    expires_at TIMESTAMPTZ,
+    confirmed_by_user_id UUID REFERENCES users(id) ON DELETE RESTRICT,
+    confirmed_at TIMESTAMPTZ, processing_started_at TIMESTAMPTZ, completed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE bulk_teaching_row_results (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    upload_session_id UUID NOT NULL
+      REFERENCES bulk_teaching_sessions(id) ON DELETE CASCADE,
+    csv_record_number INTEGER NOT NULL,
+    status VARCHAR(30) NOT NULL
+      CHECK (status IN ('PENDING','CREATED_OFFER','SKIPPED','FAILED')),
+    teaching_assignment_id UUID REFERENCES teaching_assignments(id),
+    was_attempted BOOLEAN NOT NULL DEFAULT FALSE,
+    error_code VARCHAR(100), error_message TEXT, is_retryable BOOLEAN NOT NULL DEFAULT FALSE,
+    -- display snapshots:
+    instructor_email VARCHAR(320), instructor_name VARCHAR(300),
+    department_name VARCHAR(200), program_name VARCHAR(200),
+    section_name VARCHAR(200), subject_name VARCHAR(200),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+
+### M1/M2/M3 Processing
+
+- **M1 (Upload & Validate)**: Parse CSV; apply V1–V8 on each row; store snapshots in `confirmed_rows` JSONB; return summary.
+- **M2 (Preview & Confirm)**: HOD reviews validated preview; confirms — triggers M3; expired sessions cannot be confirmed.
+- **M3 (Create Offers)**: For each valid row: normalize subject_name (btrim); INSERT PENDING_OFFER; create Notification; schedule email; record result. Each row in its own sub-transaction.
+
+## §15 Notification Design
+
+### Notification Model
+
+```
+class Notification(BaseModel):
+    __tablename__ = "notifications"
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    type: Mapped[str] = mapped_column(String(60), nullable=False)
+    is_read: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    __table_args__ = (
+        Index("ix_notifications_user_id_is_read", "user_id", "is_read"),
+        Index("ix_notifications_user_created", "user_id", text("created_at DESC")),
+        CheckConstraint(
+            "type IN ('TEACHING_OFFER_RECEIVED','TEACHING_OFFER_CANCELLED',"
+            "'TEACHING_OFFER_ACCEPTED','TEACHING_OFFER_DECLINED',"
+            "'TEACHING_ASSIGNMENT_REPLACED','TEACHING_ASSIGNMENT_CANCELLED')",
+            name="ck_notification_type",
+        ),
+    )
+```
+
+### Delivery Architecture
+
+Delivery Guarantees — Exact Specification
+
+- In-portal Notification rows written synchronously inside the same DB transaction as the state change. Durable on commit; absent on rollback.
+- Email scheduled via `schedule_email(background_tasks, sender, message)` AFTER the transaction commits — not inside the transaction block.
+- Email is at-most-once and best-effort. No retry, no queue persistence, no delivery confirmation.
+- Email failure does NOT roll back a committed assignment operation.
+- No persistent retry infrastructure exists in Phase 6. Redis-backed queue is a future enhancement (§27).
+
+### Notification Types and Triggers
+
+| Type | Trigger | Recipient(s) | Email? |
+| --- | --- | --- | --- |
+| TEACHING_OFFER_RECEIVED | PENDING_OFFER created | Instructor | Yes |
+| TEACHING_OFFER_CANCELLED | HOD/STAFF cancels PENDING_OFFER | Instructor | Yes |
+| TEACHING_OFFER_ACCEPTED | Instructor accepts → ACTIVE | HOD + MAIN_ADMIN(s) | Yes (to HOD) |
+| TEACHING_OFFER_DECLINED | Instructor declines | HOD + MAIN_ADMIN(s) | Yes (to HOD) |
+| TEACHING_ASSIGNMENT_REPLACED | Atomic replacement completes | Old instructor (Teacher A) | Yes |
+| TEACHING_ASSIGNMENT_CANCELLED | HOD/STAFF cancels ACTIVE | Instructor | Yes |
+
+Emergency cancellation (MAIN_ADMIN only) also sends TEACHING_OFFER_CANCELLED to the instructor for the notification row; the audit action is TEACHING_OFFER_EMERGENCY_CANCELLED (see §21).
+
+## §16 Authorization Matrix Updated v2.2
+
+| Operation | MAIN_ADMIN | HOD | AUTH DEPT_STAFF | INSTRUCTOR | STUDENT |
+| --- | --- | --- | --- | --- | --- |
+| List/search instructors | YES | YES | NO | NO | NO |
+| View instructor details | YES | YES | NO | YES (self) | NO |
+| Add/deactivate/reactivate dept instructor | YES (any) | YES (own dept) | NO | NO | NO |
+| Create PENDING_OFFER | YES | YES (own dept, term UPCOMING/ACTIVE) | YES (if delegated, same conditions) | NO | NO |
+| Normal cancel PENDING_OFFER | YES (any term status) | YES (dept scope, term UPCOMING/ACTIVE only) | YES (if delegated, term UPCOMING/ACTIVE only) | NO | NO |
+| Emergency cancel PENDING_OFFER | YES (any term status, separately audited) | NO | NO | NO | NO |
+| Accept PENDING_OFFER | NO | NO | NO | YES (own offer; term UPCOMING/ACTIVE at accept time) | NO |
+| Decline PENDING_OFFER | NO | NO | NO | YES (own offer; any term status) | NO |
+| Normal cancel ACTIVE assignment | YES (any term status) | YES (dept scope, term UPCOMING/ACTIVE only) | YES (if delegated, term UPCOMING/ACTIVE only) | NO | NO |
+| View assignment history | YES (all) | YES (dept scope) | YES (if delegated) | YES (own) | NO |
+| Bulk import offers | YES | YES (own dept) | YES (if delegated) | NO | NO |
+| View own section's assigned instructor | — | — | — | — | YES (own section) |
+| View notifications | YES | YES | YES | YES | YES |
+
+Scope Isolation Rule (Preserved)
+
+A permission from one role must never be combined with department scope from another role. AUTH DEPT_STAFF authorization requires explicit DepartmentStaffPermission delegation for `course.assign_instructor` in that specific department. MAIN_ADMIN's emergency cancellation right does not extend to HOD or DEPT_STAFF regardless of any delegation.
+
+## §17 Permission Catalogue Changes
+
+```
+# backend/app/core/permissions.py — Phase 6 additions:
+class PermissionCode(str, Enum):
+    # ... existing ...
+    INSTRUCTOR_VIEW          = "instructor.view"
+    INSTRUCTOR_MANAGE        = "instructor.manage"
+    TEACHING_ASSIGNMENT_VIEW = "teaching_assignment.view"
+```
+
+### Role → Permission Grants
+
+| Role | Additions |
+| --- | --- |
+| MAIN_ADMIN | All permissions (no change) |
+| HOD | `instructor.view`, `instructor.manage`, `teaching_assignment.view` |
+| INSTRUCTOR | `teaching_assignment.view` |
+| DEPARTMENT_STAFF | No automatic additions. Access via DepartmentStaffPermission delegation only. |
+
+## §18 Database Entity Design
+
+### teaching_assignments Updated v2.2
+
+```
+class TeachingAssignment(BaseModel):
+    __tablename__ = "teaching_assignments"
+
+    instructor_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    section_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sections.id", ondelete="RESTRICT"), nullable=False
+    )
+    term_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("academic_terms.id", ondelete="RESTRICT"), nullable=False
+    )
+    subject_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    # subject_name is stored after btrim() normalization in service layer
+    subject_code: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    offered_by_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(30), nullable=False)
+    cancelled_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    responded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    note: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    replaces_assignment_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("teaching_assignments.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('PENDING_OFFER','ACTIVE','DECLINED','CANCELLED','REPLACED')",
+            name="ck_ta_status",
+        ),
+        CheckConstraint(
+            "(status = 'CANCELLED' AND cancelled_reason IS NOT NULL)"
+            " OR (status != 'CANCELLED')",
+            name="ck_ta_cancelled_reason_required",
+        ),
+        CheckConstraint(
+            "char_length(btrim(subject_name)) >= 1",
+            name="ck_ta_subject_name_nonempty",
+        ),
+        # One ACTIVE instructor per slot (normalized subject):
+        Index(
+            "uq_ta_active_section_term_subject",
+            "section_id", "term_id", text("lower(btrim(subject_name))"),
+            unique=True,
+            postgresql_where=text("status = 'ACTIVE'"),
+        ),
+        # One PENDING_OFFER per slot (normalized subject):
+        Index(
+            "uq_ta_pending_section_term_subject",
+            "section_id", "term_id", text("lower(btrim(subject_name))"),
+            unique=True,
+            postgresql_where=text("status = 'PENDING_OFFER'"),
+        ),
+        Index("ix_ta_instructor_id", "instructor_id"),
+        Index("ix_ta_section_term", "section_id", "term_id"),
+        Index("ix_ta_status", "status"),
+        Index("ix_ta_replaces", "replaces_assignment_id"),
+    )
+```
+
+### notifications
+
+```
+class Notification(BaseModel):
+    __tablename__ = "notifications"
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    type: Mapped[str] = mapped_column(String(60), nullable=False)
+    is_read: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    __table_args__ = (
+        Index("ix_notifications_user_id_is_read", "user_id", "is_read"),
+        Index("ix_notifications_user_created", "user_id", text("created_at DESC")),
+        CheckConstraint(
+            "type IN ('TEACHING_OFFER_RECEIVED','TEACHING_OFFER_CANCELLED',"
+            "'TEACHING_OFFER_ACCEPTED','TEACHING_OFFER_DECLINED',"
+            "'TEACHING_ASSIGNMENT_REPLACED','TEACHING_ASSIGNMENT_CANCELLED')",
+            name="ck_notification_type",
+        ),
+    )
+```
+
+### instructor_departments Additions
+
+```
+is_active: Mapped[bool] = mapped_column(
+    Boolean, nullable=False, server_default=text("true")
+)
+assigned_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+    UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+)
+```
+
+### Module File Structure
+
+```
+backend/app/modules/
+├── teaching/
+│   ├── __init__.py
+│   ├── models.py          # TeachingAssignment
+│   ├── repository.py
+│   ├── service.py         # offer/accept/decline/cancel/replace logic
+│   ├── router.py
+│   ├── schemas.py
+│   ├── notifications.py   # email message builders
+│   ├── bulk_models.py     # BulkTeachingSession, BulkTeachingRowResult
+│   ├── bulk_service.py    # M1/M2/M3
+│   └── bulk_router.py
+└── notifications/
+    ├── __init__.py
+    ├── models.py
+    ├── repository.py
+    ├── service.py
+    ├── router.py
+    └── schemas.py
+```
+
+## §19 Constraints and Indexes Updated v2.2
+
+### teaching_assignments Constraints
+
+| Name | Type | Definition |
+| --- | --- | --- |
+| `ck_ta_status` | CHECK | `status IN ('PENDING_OFFER','ACTIVE','DECLINED','CANCELLED','REPLACED')` |
+| `ck_ta_cancelled_reason_required` | CHECK | `(status='CANCELLED' AND cancelled_reason IS NOT NULL) OR status!='CANCELLED'` |
+| `ck_ta_subject_name_nonempty` | CHECK | `char_length(btrim(subject_name)) >= 1` |
+| `uq_ta_active_section_term_subject` | UNIQUE PARTIAL INDEX | `(section_id, term_id, lower(btrim(subject_name))) WHERE status = 'ACTIVE'` |
+| `uq_ta_pending_section_term_subject` | UNIQUE PARTIAL INDEX | `(section_id, term_id, lower(btrim(subject_name))) WHERE status = 'PENDING_OFFER'` |
+
+Subject-Name Normalization Consistency (v2.2)
+
+Both partial unique indexes use `lower(btrim(subject_name))`. The service layer must apply `btrim()` to `subject_name` before storing any row and before performing any slot lookup (V5, V6 slot comparison). This ensures that "CS 301", " CS 301", and "CS 301 " all map to the same slot. The normalized (btrimmed) value is what gets stored in the row.
+
+Partial Index Semantics
+
+Terminal states (DECLINED, CANCELLED, REPLACED) are not covered by either index — many historical rows may share the same (section, term, subject) values. This is intentional: history rows are never deleted.
+
+### instructor_departments New Indexes
+
+```
+CREATE INDEX ix_instructor_depts_dept_active
+  ON instructor_departments(department_id, user_id) WHERE is_active = TRUE;
+CREATE INDEX ix_instructor_depts_user_active
+  ON instructor_departments(user_id) WHERE is_active = TRUE;
+```
+
+### notifications Indexes
+
+```
+CREATE INDEX ix_notifications_user_id_is_read ON notifications(user_id, is_read);
+CREATE INDEX ix_notifications_user_created   ON notifications(user_id, created_at DESC);
+```
+
+## §20 API Endpoint Specifications
+
+### Instructor Department Management
+
+GET/api/v1/departments/{dept_id}/instructors
+
+List instructors associated with a department. Query: ?is_active=
+
+instructor.view + dept scope
+
+POST/api/v1/departments/{dept_id}/instructors
+
+Add instructor to department. Body: `{"user_id": "uuid"}`
+
+instructor.manage + dept scope
+
+PATCH/api/v1/departments/{dept_id}/instructors/{user_id}
+
+Activate or deactivate instructor in department. Body: `{"is_active": bool}`
+
+instructor.manage + dept scope
+
+### Teaching Assignment Lifecycle
+
+GET/api/v1/teaching/assignments
+
+List assignments. Query: ?status=, ?section_id=, ?term_id=, ?instructor_id=. Scoped by role. Response includes all assignment detail fields (§09).
+
+teaching_assignment.view + role scope
+
+GET/api/v1/teaching/assignments/{id}
+
+Single assignment detail. All fields from §09 assignment detail table including replacement chain navigation.
+
+teaching_assignment.view + scope
+
+POST/api/v1/teaching/assignments
+
+Create PENDING_OFFER. Runs V1–V7. Service btrim()s subject_name before storing. Term must be UPCOMING or ACTIVE. Returns 201; 409 if slot already has PENDING_OFFER.
+
+course.assign_instructor + dept scope; term status ∈ {UPCOMING, ACTIVE}
+
+```
+{"instructor_id":"uuid","section_id":"uuid","term_id":"uuid",
+ "subject_name":"string","subject_code":"string|null","note":"string|null"}
+```
+
+POST/api/v1/teaching/assignments/{id}/accept
+
+Instructor accepts own PENDING_OFFER. Term status re-checked inside transaction (FOR SHARE on academic_terms row — see §22-A). Atomic replacement if ACTIVE row exists. Returns updated assignment (ACTIVE).
+
+INSTRUCTOR role; offer.instructor_id == current_user.id
+
+POST/api/v1/teaching/assignments/{id}/decline
+
+Instructor declines own PENDING_OFFER → DECLINED. Allowed regardless of term status. Optional body: `{"reason":"..."}`
+
+INSTRUCTOR role; offer.instructor_id == current_user.id
+
+POST/api/v1/teaching/assignments/{id}/cancel
+
+Normal cancel: cancels PENDING_OFFER or ACTIVE assignment. Term must be UPCOMING or ACTIVE — returns 400 if term is COMPLETED or ARCHIVED. For ACTIVE: blocked if PENDING_OFFER exists for same slot.
+
+course.assign_instructor + dept scope; term status ∈ {UPCOMING, ACTIVE}
+
+```
+{"cancelled_reason":"string (required)"}
+```
+
+POST/api/v1/teaching/assignments/{id}/emergency-cancel
+
+**Emergency cancel (MAIN_ADMIN only).** Cancels stranded PENDING_OFFER rows in COMPLETED or ARCHIVED terms. Cannot be used on ACTIVE assignments. Triggers TEACHING_OFFER_EMERGENCY_CANCELLED audit event. Returns 400 if assignment is not PENDING_OFFER or term is UPCOMING/ACTIVE (use normal cancel instead).
+
+MAIN_ADMIN role only; no dept scope restriction
+
+```
+{"cancelled_reason":"string (required)","emergency_reason":"string (required)"}
+```
+
+GET/api/v1/teaching/my-assignments
+
+Instructor's own assignments and pending offers. Query: ?status=, ?term_id=
+
+INSTRUCTOR role (own records only)
+
+GET/api/v1/teaching/stranded-offers
+
+Lists PENDING_OFFER rows in COMPLETED or ARCHIVED terms. Query: ?term_id=. Used by MAIN_ADMIN to identify candidates for emergency cancellation.
+
+MAIN_ADMIN role only
+
+### Student Teaching Information
+
+GET/api/v1/students/me/section-instructors
+
+Currently ACTIVE instructor(s) for the student's enrolled section(s) in the specified term. Only ACTIVE assignments included. ARCHIVED term → empty response (consistent with §13). Student cannot query another section.
+
+STUDENT role (own enrollment scope). No assignment management fields exposed.
+
+```
+Response: [{"subject_name":"...","subject_code":"...|null",
+  "instructor_name":"First Last","section_name":"...","term_name":"Fall 2026"}]
+```
+
+### Bulk Import
+
+POST/api/v1/teaching/bulk/upload
+
+Upload CSV. Per-row validation including V8 (dept+program+section resolution). No silent skipping. Multipart: `file` + `term_id`.
+
+course.assign_instructor + dept scope
+
+GET/api/v1/teaching/bulk/{session_id}
+
+Get session status and per-row results.
+
+course.assign_instructor + dept scope
+
+POST/api/v1/teaching/bulk/{session_id}/confirm
+
+Confirm and trigger M3. Creates PENDING_OFFER rows. Session must be VALIDATED and not expired.
+
+course.assign_instructor + dept scope (not restricted to same uploader)
+
+## §21 Audit Events
+
+| AuditAction Constant | Value | Trigger |
+| --- | --- | --- |
+| INSTRUCTOR_DEPT_ADDED | "instructor_dept.added" | HOD/admin adds instructor to dept |
+| INSTRUCTOR_DEPT_DEACTIVATED | "instructor_dept.deactivated" | Deactivate from dept |
+| INSTRUCTOR_DEPT_REACTIVATED | "instructor_dept.reactivated" | Reactivate in dept |
+| TEACHING_OFFER_CREATED | "teaching.offer_created" | HOD/STAFF creates PENDING_OFFER |
+| TEACHING_OFFER_ACCEPTED | "teaching.offer_accepted" | Instructor accepts → ACTIVE |
+| TEACHING_OFFER_DECLINED | "teaching.offer_declined" | Instructor declines |
+| TEACHING_OFFER_CANCELLED | "teaching.offer_cancelled" | HOD/STAFF cancels PENDING_OFFER (normal, term UPCOMING/ACTIVE) |
+| TEACHING_ASSIGNMENT_CANCELLED | "teaching.assignment_cancelled" | HOD/STAFF cancels ACTIVE (normal, term UPCOMING/ACTIVE) |
+| TEACHING_ASSIGNMENT_REPLACED | "teaching.assignment_replaced" | Old assignment → REPLACED (logged on the old row) |
+| **TEACHING_OFFER_EMERGENCY_CANCELLED** | "teaching.offer_emergency_cancelled" | MAIN_ADMIN emergency cancel in COMPLETED/ARCHIVED term. Payload includes emergency_reason. |
+| TEACHING_BULK_UPLOADED | "teaching.bulk_uploaded" | Bulk session created and validated |
+| TEACHING_BULK_CONFIRMED | "teaching.bulk_confirmed" | HOD confirms bulk session |
+| TEACHING_BULK_COMPLETED | "teaching.bulk_completed" | M3 processing finished |
+
+Replacement logs two audit rows in the same transaction: TEACHING_ASSIGNMENT_REPLACED (entity_id = old_id) and TEACHING_OFFER_ACCEPTED (entity_id = new_id). Emergency cancellation audit payload must include `emergency_reason` and `admin_user_id` alongside the standard `cancelled_reason`.
+
+## §22 Transaction and Concurrency Handling Extended v2.2
+
+### Locking Convention
+
+The codebase uses a parent-first locking convention. The lock ordering for acceptance is: AcademicTerm row (FOR SHARE), then PENDING_OFFER row (FOR UPDATE), then existing ACTIVE row (FOR UPDATE) if any. This consistent ordering must be applied to ALL operations that touch the same set of rows.
+
+### Case A: Term Status Changing Concurrently with Acceptance New v2.2
+
+**Scenario:** A term transitions from ACTIVE to COMPLETED at the same moment an instructor attempts to accept a pending offer for that term.
+
+**Problem:** Checking term status before the acceptance transaction begins leaves a window where the term can change between the check and the write.
+
+**Solution:** Check term status *inside* the acceptance transaction using SELECT FOR SHARE on the academic_terms row:
+
+```
+BEGIN;
+
+-- Lock the term row with a shared lock:
+-- FOR SHARE prevents any concurrent UPDATE to this row (which term-status transitions require)
+-- without blocking other concurrent reads.
+SELECT status FROM academic_terms
+  WHERE id = :term_id
+  FOR SHARE;
+
+-- Now check status:
+IF status NOT IN ('UPCOMING', 'ACTIVE') THEN
+  ROLLBACK;
+  RAISE 400 "Teaching assignment offers cannot be accepted for completed or archived terms.";
+END IF;
+
+-- ... proceed with PENDING_OFFER lock and state changes ...
+
+COMMIT;
+```
+
+FOR SHARE vs FOR UPDATE on the Term Row
+
+FOR SHARE is sufficient here because we only need to prevent a concurrent status UPDATE while we are inside the transaction — we do not need exclusive access to the term. If the term-status update service uses SELECT FOR UPDATE on the term row before changing it, then our FOR SHARE will block until the status update completes, and we will then read the new status and correctly reject. If the term-status update service does NOT use row-level locking, this cannot be fully guaranteed at the application layer alone — in that case, FOR UPDATE on the term row should be used instead, with the understanding that it serializes all concurrent term-related operations.
+
+### Case B: First Assignment (No Existing ACTIVE)
+
+No ACTIVE row exists for slot X. One PENDING_OFFER exists. Instructor submits duplicate acceptance requests (network glitch / double-submit).
+
+- Both requests: SELECT FOR SHARE on academic_terms row; SELECT FOR UPDATE on the PENDING_OFFER row.
+- PostgreSQL serializes these: first acquires the PENDING_OFFER lock, sees status = PENDING_OFFER → updates to ACTIVE → commits.
+- Second: acquires the PENDING_OFFER lock → sees status = ACTIVE → raises 422 "Cannot accept an offer with status ACTIVE".
+- The `uq_ta_active_section_term_subject` partial unique index acts as the final safety net: even if the app-level status check is bypassed, a second ACTIVE row for the same slot causes IntegrityError → 409.
+
+Two different instructors cannot race on the same slot because V5 / `uq_ta_pending_section_term_subject` prevents two simultaneous PENDING_OFFERs for the same slot.
+
+### Case C: Replacement (Teacher A ACTIVE, Teacher B PENDING_OFFER)
+
+Teacher A ACTIVE. HOD creates offer to Teacher B → one PENDING_OFFER for slot. Teacher B accepts.
+
+1. SELECT FOR SHARE on academic_terms (term_id) — confirm term ∈ {UPCOMING, ACTIVE}.
+2. SELECT FOR UPDATE on Teacher B's PENDING_OFFER row — confirm status = PENDING_OFFER.
+3. SELECT FOR UPDATE on the ACTIVE row for same slot (lower(btrim(subject_name)) match) — confirm status = ACTIVE.
+4. UPDATE old row: ACTIVE → REPLACED.
+5. UPDATE new row: PENDING_OFFER → ACTIVE; set `replaces_assignment_id = old_id`.
+6. Write Notification rows in transaction.
+7. COMMIT. Partial unique index on ACTIVE fires if two ACTIVE rows would result → IntegrityError → 409.
+8. After commit: schedule emails.
+
+### Case D: Concurrent Cancellation of ACTIVE and Acceptance of Replacement New v2.2
+
+**Scenario:** Teacher A is ACTIVE. Teacher B has a PENDING_OFFER for the same slot. At the same moment, the HOD tries to cancel Teacher A's ACTIVE assignment AND Teacher B tries to accept their offer.
+
+**Deadlock risk without consistent lock order:**
+
+- Acceptance path: tries to lock PENDING_OFFER, then ACTIVE.
+- Cancellation path (if it goes straight for the ACTIVE row): locks ACTIVE, then tries to check for PENDING_OFFER to enforce the guard ("cannot cancel ACTIVE with pending replacement").
+- If both paths hold one lock and wait for the other, PostgreSQL will detect the deadlock and abort one transaction with error code `40P01`.
+
+**Solution — consistent lock order for ALL slot operations:**
+
+1. Lock AcademicTerm row (FOR SHARE) — both acceptance and cancellation.
+2. Lock PENDING_OFFER row (FOR UPDATE) — if one exists for the slot.
+3. Lock ACTIVE row (FOR UPDATE).
+
+The HOD cancellation path must follow this order too:
+
+```
+-- HOD cancel-ACTIVE path (consistent with acceptance lock order):
+BEGIN;
+
+SELECT status FROM academic_terms WHERE id = :term_id FOR SHARE;
+-- Check term ∈ {UPCOMING, ACTIVE} (normal cancel only)
+
+-- Check for and lock any PENDING_OFFER on this slot:
+SELECT id, status FROM teaching_assignments
+  WHERE section_id = :section_id
+    AND term_id    = :term_id
+    AND lower(btrim(subject_name)) = lower(btrim(:subject_name))
+    AND status = 'PENDING_OFFER'
+  FOR UPDATE;
+-- If found: ROLLBACK; return 409 "Cancel the pending replacement offer first."
+
+-- Lock the ACTIVE row:
+SELECT id, status FROM teaching_assignments
+  WHERE id = :assignment_id AND status = 'ACTIVE'
+  FOR UPDATE;
+
+-- Set ACTIVE → CANCELLED:
+UPDATE teaching_assignments
+  SET status = 'CANCELLED', cancelled_reason = :reason, updated_at = NOW()
+  WHERE id = :assignment_id;
+
+COMMIT;
+```
+
+**Deadlock handling:** If a deadlock is detected by PostgreSQL (`40P01`), the aborted transaction should be surfaced to the caller as 503 Service Unavailable or 409 Conflict with message "Operation conflict — please retry." The service layer must catch `sqlalchemy.exc.OperationalError` with `pgcode == '40P01'` and return an appropriate 409 response. At most one automatic retry per request is acceptable.
+
+### Notification Writes in Transactions
+
+Notification rows are written inside the same transaction as the state change. If the transaction rolls back (including deadlock abort), the notification is not persisted. Email is scheduled via BackgroundTasks after commit — only on successful commit.
+
+### Bulk Import Partial Failure
+
+During M3 processing, each row is inserted in its own sub-transaction. A failure on row N does not roll back successfully created offers for rows 1..N-1. The row result status captures FAILED rows; the session's `failed_count` is updated accordingly.
+
+## §23 Error Handling Updated v2.2
+
+### HTTP Error Code Convention
+
+| Code | When Used |
+| --- | --- |
+| 400 | Semantic validation failure (V1–V8): missing/invalid field; term is ARCHIVED/COMPLETED; subject_name empty after btrim; section not found or ambiguous in bulk; emergency cancel attempted on ACTIVE row or UPCOMING/ACTIVE term |
+| 403 | Authorization failure: wrong role, wrong dept scope, instructor trying to accept another's offer, HOD attempting emergency cancel |
+| 404 | Assignment/session not found |
+| 409 | DB-enforced conflict: slot already has PENDING_OFFER (V5); two ACTIVE rows attempted; IntegrityError from unique indexes; cancel-ACTIVE blocked by in-flight replacement; deadlock detected (40P01) |
+| 422 | Invalid status transition: accepting a non-PENDING_OFFER; cancelling an already-terminal assignment |
+| 500 | Unexpected IntegrityError not matching a known constraint; unhandled DB error |
+
+### Specific Error Messages
+
+| Scenario | Code | Message |
+| --- | --- | --- |
+| V5: slot already has PENDING_OFFER | 409 | "A pending offer already exists for section '\[S\]', subject '\[X\]', term '\[T\]'. Cancel the existing offer before creating a new one." |
+| Accepting a non-PENDING_OFFER | 422 | "Cannot accept an offer with status \[STATUS\]." |
+| Term COMPLETED/ARCHIVED at accept time | 400 | "Teaching assignment offers cannot be accepted for completed or archived terms." |
+| Term COMPLETED/ARCHIVED at normal cancel | 400 | "Normal cancellation is not available for completed or archived terms. Contact MAIN_ADMIN for emergency cancellation." |
+| Emergency cancel on UPCOMING/ACTIVE term | 400 | "Emergency cancellation is for completed or archived terms only. Use the standard cancel endpoint." |
+| Emergency cancel on ACTIVE assignment | 400 | "Emergency cancellation applies only to pending offers, not active assignments." |
+| Cancel-ACTIVE with in-flight pending replacement | 409 | "A pending replacement offer exists for this slot. Cancel the replacement offer for \[instructor name\] before cancelling this assignment." |
+| Concurrent second accept (race) | 422 | "This offer has already been accepted. Please refresh." |
+| Unique index violation: ACTIVE slot | 409 | "An active assignment already exists for this section, subject, and term." |
+| Deadlock detected (40P01) | 409 | "Operation conflict — please retry." |
+| V8: section not found | 400 (row error) | "No active section named '\[S\]' found in program '\[P\]' under department '\[D\]'." |
+| V8: section ambiguous | 400 (row error) | "Multiple sections named '\[S\]' exist in program '\[P\]'. Use the manual assignment endpoint." |
+
+### IntegrityError Handling
+
+All service methods writing to `teaching_assignments` must catch `sqlalchemy.exc.IntegrityError`, inspect `constraint_name`, and return the appropriate 409 response. Catch `sqlalchemy.exc.OperationalError` with `pgcode == '40P01'` for deadlocks → 409. Unknown IntegrityError constraint names are re-raised as 500.
+
+## §24 Testing Strategy
+
+### Service Layer (Unit Tests)
+
+- V1–V8 validation: positive and negative case per rule.
+- State machine: each allowed and disallowed transition.
+- Accept — simple (no existing ACTIVE): slot transitions to ACTIVE, replaces_assignment_id = NULL.
+- Accept — replacement: ACTIVE → REPLACED, new → ACTIVE, replaces_assignment_id set.
+- ACTIVE cancel guard: blocked when PENDING_OFFER exists for same slot.
+- Content ownership: assert replacement transaction issues no UPDATE on content tables.
+- Term status at acceptance: COMPLETED or ARCHIVED term blocks acceptance with 400.
+- Normal cancel blocked by COMPLETED/ARCHIVED term: 400.
+- Emergency cancel: MAIN_ADMIN can cancel stranded PENDING_OFFER in ARCHIVED term; non-MAIN_ADMIN gets 403; ACTIVE row gets 400.
+- Instructor deactivation: deactivated instructor cannot accept (V1 fails).
+- Subject normalization: "CS 301 " and "CS 301" treated as same slot.
+
+### DB Integration Tests
+
+- `uq_ta_active_section_term_subject`: second ACTIVE row → IntegrityError.
+- `uq_ta_pending_section_term_subject`: second PENDING_OFFER for same slot (any instructor) → IntegrityError.
+- lower(btrim()) normalization: "CS 301 " and " CS 301" and "CS 301" collide on both indexes.
+- Replacement transaction: concurrent duplicate accept → first succeeds, second gets 422.
+- InstructorDepartment `is_active`: deactivated instructor loses dept scope after M1 fix.
+- replaces_assignment_id chain: three-link replacement history navigable.
+- V8 dept/section mismatch: row fails; other valid rows succeed.
+- V8 section ambiguous: row fails with SECTION_AMBIGUOUS.
+- Deadlock scenario (Case D): cancellation and acceptance competing on same slot → one proceeds, other gets 409 or is retried.
+
+### Router Tests (HTTP Layer)
+
+- Authorization matrix: each endpoint × each role (401/403 where matrix says NO).
+- Accept own offer only: instructor A cannot accept instructor B's offer (403).
+- MAIN_ADMIN cannot accept on behalf of instructor (403).
+- HOD cross-dept: HOD of Dept A cannot cancel assignment in Dept B (403).
+- Normal cancel in COMPLETED term: 400 for HOD/STAFF; MAIN_ADMIN uses emergency-cancel endpoint.
+- Emergency cancel by HOD: 403.
+- AUTH DEPT_STAFF: with delegation can create offer; without delegation gets 403.
+- Student endpoint: ACTIVE only; excludes PENDING_OFFER, REPLACED, CANCELLED; excluded ARCHIVED term.
+- Stranded-offers endpoint: MAIN_ADMIN only; returns PENDING_OFFERs in COMPLETED/ARCHIVED terms.
+- Bulk: valid CSV creates correct PENDING_OFFER count; invalid rows produce FAILED results; no silent skipping.
+
+### Notification Tests
+
+- Notification row in transaction: rolls back with transaction rollback.
+- Email scheduled after successful commit only.
+- Emergency cancel triggers notification to instructor and audit entry TEACHING_OFFER_EMERGENCY_CANCELLED.
+
+## §25 Phase 7 Dependencies
+
+- Phase 6 uses `subject_name` free text. Phase 7 adds a formal Course catalog. Migration in Phase 7: add nullable `course_id FK→courses.id` on `teaching_assignments`.
+- Phase 7 may tighten the partial unique indexes to use `course_id` instead of `lower(btrim(subject_name))`.
+- "Department offering the subject" is derived via section→program→department JOIN in Phase 6. Phase 7's course catalog may add a direct course→department FK.
+- Phases 9/10 must implement `created_by_user_id` FK on content models per §11 invariant.
+- Phases 9/10 must implement the archival visibility filter per §13.
+
+## §26 Implementation Milestones
+
+M1Dept Management + Notifications Infrastructure\~2 days
+
+- Migration: add `is_active` + `assigned_by_user_id` to `instructor_departments`; add indexes
+- **Update DepartmentScopeRepository.user_has_department_permission() — mandatory**
+- New permissions: `instructor.view`, `instructor.manage` in PermissionCode + ROLE_PERMISSIONS
+- Instructor dept CRUD endpoints; migration: create `notifications` table; new `notifications/` module
+- Tests: dept CRUD, is_active scope enforcement, notifications CRUD
+
+M2Teaching Assignment Offer/Accept/Decline/Cancel\~3 days
+
+- Migration: create `teaching_assignments` with all constraints including `lower(btrim(subject_name))` indexes
+- New `teaching/` module; new permission `teaching_assignment.view`
+- Offer creation (V1–V7, btrim normalization, notifications)
+- Accept (term lock via FOR SHARE, Case B/C concurrency); decline; normal cancel; cancel guard
+- Emergency cancel endpoint (MAIN_ADMIN, TEACHING_OFFER_EMERGENCY_CANCELLED audit)
+- Stranded-offers listing endpoint
+- Student endpoint: `GET /students/me/section-instructors`
+- Tests: state machine, V-rules, authorization matrix, term lock, emergency cancel
+
+M3Replacement Workflow + History + Admin Endpoints\~2 days
+
+- Atomic replacement transaction with consistent lock order (Case D deadlock prevention)
+- replaces_assignment_id chain; replacement notifications; history endpoints
+- Admin-level listing; AUTH DEPT_STAFF authorization via DepartmentStaffPermission
+- Audit event logging for all state transitions including emergency cancel
+- Tests: atomic replacement, deadlock scenario (Case D), history chain, dept staff authorization
+
+M4Bulk CSV Import\~3 days
+
+- Migration: create `bulk_teaching_sessions` + `bulk_teaching_row_results` tables
+- Bulk upload: CSV parse with all columns including program; V8 section resolution (dept+program+section); no silent skipping; btrim normalization on subject_name
+- Bulk preview (M2 confirm); bulk processing (M3: create PENDING_OFFER per valid row, notifications)
+- Tests: valid CSV, invalid rows, section not found, section ambiguous, dept mismatch, partial failure
+
+## §27 Risks and Mitigations
+
+| Risk | Mitigation |
+| --- | --- |
+| DepartmentScopeRepository not updated in M1 | M1 makes the DependencyScope update mandatory with an integration test verifying deactivated instructor loses scope. |
+| Race: two concurrent accept requests for same offer | SELECT FOR UPDATE serializes; ACTIVE partial unique index as final safety net → 422/409. |
+| Term status change concurrent with acceptance | SELECT FOR SHARE on academic_terms row inside acceptance transaction (Case A). |
+| Deadlock: cancel-ACTIVE vs accept-replacement | Consistent lock order (term → PENDING_OFFER → ACTIVE) for all slot operations (Case D). Deadlock caught → 409 with retry advice. |
+| Stranded PENDING_OFFER rows in COMPLETED/ARCHIVED terms | Stranded-offers listing API; MAIN_ADMIN emergency cancel endpoint. No auto-cancellation. |
+| Section ambiguity in bulk import (same name, different semester levels) | V8 returns SECTION_AMBIGUOUS error — never silently chooses. HOD uses manual endpoint for such rows. |
+| Subject name collisions across normalized/un-normalized representations | Service layer btrim()s all subject_name values before INSERT and before slot comparison. Indexes use lower(btrim(subject_name)). |
+| Email delivery failure | In-portal Notification row is durable. Email is best-effort. Redis-backed queue is a future enhancement. |
+| Content item gets wrong created_by_user_id if replacement service accidentally touches content tables | Replacement transaction scope is teaching_assignments + notifications only. Code review checkpoint. |
+
+## §28 Decisions Log (All Questions Resolved)
+
+Q1 — DepartmentScopeRepository Update Timing
+
+When to update DepartmentScopeRepository after adding is_active?
+
+**Mandatory in M1.** Update DependencyScope atomically with the migration. Integration test verifies it.
+
+Q2 — COMPLETED Term Behavior
+
+Can new assignment offers be created or accepted for COMPLETED terms?
+
+**COMPLETED = Frozen.** No new offers, no acceptance, no replacement, no normal cancellation. MAIN_ADMIN emergency cancel available for stranded PENDING_OFFERs. ARCHIVED additionally triggers §13 content visibility rules.
+
+Q3 — Instructor Account Deactivation
+
+What happens to pending offers when an instructor is deactivated?
+
+**No auto-cancellation.** PENDING_OFFER rows remain recorded. ACTIVE records remain. Department arranges replacement through normal workflow. Account inactive status is distinct from assignment status.
+
+Q4 — Assignment History Access
+
+Who can see REPLACED and DECLINED assignments?
+
+MAIN_ADMIN: global. HOD: dept scope. INSTRUCTOR: own rows only (personal status history, not resource access). Replaced instructor does NOT retain teaching-management access.
+
+Q5 — Notification Listing Scope
+
+Return all or unread only?
+
+**Return recent (read + unread).** Include `is_read` in response. Default: last 50. `?unread_only=true` available.
+
+Q6 — MAIN_ADMIN Accept on Behalf of Instructor
+
+Can MAIN_ADMIN accept or decline on behalf of an instructor?
+
+**No.** Only the instructor receiving the offer can accept or decline. MAIN_ADMIN retains global oversight and emergency cancellation only.
+
+---
+
+Phase 6 Technical Design — v2.2 · 2026-11-29 · Design review only. No implementation until approval.
